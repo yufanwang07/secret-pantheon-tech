@@ -33,7 +33,7 @@ each champion, what other teams draft, head-to-head on the ladder, and who's lik
 
 ### 2. Install the script
 
-**[➜ Click here to install secret pantheon tech](https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/main/secret_pantheon_tech.user.js)**
+**[➜ Click here to install secret pantheon tech (CAMBC)](https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/cambc/secret_pantheon_tech.user.js)**
 
 Your userscript manager opens an install page: click **Install**, then open or refresh any page under
 `2026a.battlecode.co.uk/game/`. Sign in to the platform for everything tied to your team (your stats, head-to-head,

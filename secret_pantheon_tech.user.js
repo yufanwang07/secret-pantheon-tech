@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         secret pantheon tech
 // @namespace    prominence-chan/cambc
-// @version      2026-11-13.2
+// @version      2026-11-27.1
 // @description  Compact Florent-style team, matches and ladder pages for Cambridge Battlecode in its own theme, plus stats (win rate by map, vs champion, champion picks), head-to-head on the ladder, quick unranked challenges and a tournament predictor (single/double elimination, title odds, most common bracket).
 // @match        https://2026a.battlecode.co.uk/game/*
 // @match        https://*.battlecode.co.uk/game/*
-// @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/main/secret_pantheon_tech.user.js
-// @downloadURL  https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/main/secret_pantheon_tech.user.js
+// @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/cambc/secret_pantheon_tech.user.js
+// @downloadURL  https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/cambc/secret_pantheon_tech.user.js
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
