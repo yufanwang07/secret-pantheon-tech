@@ -1,6 +1,6 @@
 # secret pantheon tech (FCL)
 
-A Tampermonkey userscript that adds deeper stats, one-click scrimmages, compact match views, and a tournament predictor to **Florent Code League** (`code.florent.vc`).
+A Tampermonkey userscript that adds denser match history and ladder views, bot versions, stats and a sprint predictor to **Florent Code League** (`code.florent.vc`).
 
 > Looking for another competition? See the [`main`](https://github.com/yufanwang07/secret-pantheon-tech) branch for the full branch index (including [`cambc`](https://github.com/yufanwang07/secret-pantheon-tech/tree/cambc)).
 
@@ -17,30 +17,21 @@ Updates check automatically via `@updateURL` on this `fcl` branch. It uses a sep
 
 ## What it adds
 
-- **Ladder (`/ladder`)**
-  - `vs` column showing your map-normalized win rate against each team over the last 7 days on your active bot (hover for per-map breakdown).
-  - One-click **Quick unrated** (7 random maps) and **Least-data unrated** (7 least-played maps vs that team in the last 7 days; dims once every map in the active pool is covered) directly in each row, with a bottom-right toast linking straight to the queued match.
-  - Filtered category ranks (`#1`, `#2`, ...) alongside overall ladder ranks when using Nordic / Non-Nordic / Student / Non-Student filters.
-  - `original view` toggle in the header to drop back to stock Florent layout at any time.
-- **Team pages (`/team`, `/team/:teamId`)**
-  - 7-day Elo delta badge in the header plus one-click Quick 7 / Least-data 7 challenge buttons on opponent pages.
-  - **Turret builds** card (`last 5 / 50 / 500` games, `all / rated / unrated`) across all 4 FCL turrets (Gunner, Sentinel, Launcher, Spike): build share, average per game, and win rate when built.
-  - **Win rate by map** card (head-to-head vs opponent on their page; normalized across opponents on yours).
-  - **Team matchups** card (`1h / 3h / 12h / 24h / 2d / 7d`, sortable by rank, win rate, or games played).
-  - **Matches of interest** (head-to-head vs your team on opponent pages), **Live** strip, and enhanced **Match History** with bot version tags (`vN`), pre-match Elo + deltas, `fold runs` for consecutive unrated matches, `color: result / elo`, and pagination. Native Settings tab and Share modal remain untouched.
-- **Matches (`/matches`)**
-  - Keeps Florent's full native filter bar (type, date range, maps, left/right teams, bot version, W/L).
-  - Sticky right-hand **Statistics of interest** panel: map- and opponent-normalized win rate, win rate by map, vs enemy turret, with our turret, toughest opponents, and game length / win-condition breakdown (auto-switches to 1v1 matchup stats when both sides filter to a single team).
-  - Compact match list with `active bot unrated`, `fold runs`, `my team left`, and `color: result / elo` toggles.
-- **Match detail (`/match/:matchId`)**
-  - One-click **Random 7**, **Least-data 7**, and **Rematch** (replaying the exact maps from that match) action strip, plus a series turret-totals comparison bar.
-- **Tournament Predictor (`/predictor`)**
-  - Added to the sidebar right below **Tournaments**.
-  - Simulates **All Ladder**, **Nordic**, **Non-Nordic**, **Student**, **Non-Student**, or any published FCL tournament (locking in completed matches with a `live bracket / pure odds` toggle).
-  - Supports **Single Elimination** (exact) and **Double Elimination** (20,000 Monte Carlo runs), `Bo5 / Bo7 / Bo9 / Bo15 / Bo21`, Elo blended with recent head-to-head results, **Your run** summary, **Title odds** table, and a zoomable/pannable **Most common bracket** view.
+No theme of its own: everything new reuses the site's existing classes (tables, cards, headings, buttons), and the only injected CSS is spacing (tighter rows) plus hiding folded rows.
+
+- **Compression**
+  - Native match history rows (matches page, team pages) are tightened, and consecutive unrated matches vs the same opponent fold into one row (`3x ▸` to expand; hover for map / series totals).
+  - Ladder rows are tightened (bios clamp to one line).
+- **Versioning**
+  - Bot version (`vN`) next to each team name on native match rows.
+  - Stats use your active bot (the submission marked active; falls back to your latest rated version, then your newest version) and opponents' latest bot.
+- **Analytics**
+  - Ladder `vs` column: a real table column after Rating with your map-normalized win rate vs each team (active bot vs their latest bot, last 7 days; hover for per-map breakdown).
+  - Team pages: turret builds, win rate by map (or us vs them by map), and matchups tables. Opponent pages also get plain Quick 7 / Least-data 7 unrated challenge buttons next to the native Unrated Challenge button.
+  - Matches page: statistics section (by map, vs enemy turret, with our turret, toughest opponents, game length / win conditions), switching to pair stats when the filters pick one team on each side.
+  - Predictor (`/predictor`, in the sidebar under Tournaments): sprint brackets (no qualifiers) or a ladder field, exact single elim or 20,000-sim double elim, Elo blended with head-to-head results restricted to each team's latest bot version. Shows our run, title odds and a projected bracket as plain tables.
 
 ## Troubleshooting
 
-- **Missing data when signed out**: `/api/ladder` is public, while match history, turret stats, and one-click challenges require an active `code.florent.vc` session.
-- **Switch back temporarily**: click `original view` in the Ladder, Team, or Matches header.
+- **Missing data when signed out**: `/api/ladder` is public, while match history, turret stats, and challenges require an active `code.florent.vc` session.
 - **Clear cached stats**: run `Object.keys(localStorage).filter(k => k.startsWith('fcl-spt:')).forEach(k => localStorage.removeItem(k))` in DevTools console and reload.
