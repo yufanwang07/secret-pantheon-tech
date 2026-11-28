@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         secret pantheon tech (FCL)
 // @namespace    prominence-chan/fcl
-// @version      2026-11-27.1
+// @version      2026-11-27.2
 // @description  Florent Code League enhancements: stats (win rate by map, turret builds, vs/with enemy turret, matchups), ladder head-to-head + one-click random & least-data unrated challenges, compact match history with unrated run folding, match detail rematch bar, and a single/double-elimination tournament predictor.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js
@@ -1181,9 +1181,18 @@
         table.classList.add('fpt-ladder-tbl');
 
         const theadRow = table.querySelector('thead tr');
-        const th0 = theadRow?.children[0];
-        if (th0 && !th0.querySelector('.fpt-th-vs')) {
-            th0.append(h('span', { class: 'fpt-th-vs', title: 'Map-normalized win rate vs team (last 7d, active bot)' }, 'vs'));
+        if (theadRow && !theadRow.querySelector('.fpt-th-vs-hdr')) {
+            const thH = h('th', { class: 'fpt-th-vs-hdr', title: 'Map-normalized win rate vs team (last 7d, active bot)' }, 'vs');
+            const last = theadRow.lastElementChild;
+            if (last && last.classList.contains('fpt-act-hdr')) {
+                last.before(thH);
+            } else {
+                theadRow.append(thH);
+            }
+        }
+        if (theadRow && !theadRow.querySelector('.fpt-act-hdr')) {
+            const thA = h('th', { class: 'fpt-act-hdr' }, h('span', { class: 'fpt-act-t', title: 'Quick unrated / least-data vs team' }, '⚡'));
+            theadRow.append(thA);
         }
 
         const nameToTeam = new Map();
@@ -1229,10 +1238,12 @@
                     td0.classList.remove('fpt-is-filtered');
                 }
 
-                let vsEl = td0.querySelector('.fpt-vs-cell');
-                if (!vsEl) {
+                // vs column: own cell right after the team column
+                const vsCol = tds[1];
+                let vsEl = vsCol?.querySelector('.fpt-vs-cell');
+                if (!vsEl && vsCol) {
                     vsEl = h('span', { class: 'fpt-vs-cell' });
-                    td0.append(vsEl);
+                    vsCol.prepend(vsEl);
                 }
                 const recs = isOwn ? [] : vsRecs(teamId);
                 const mn = recs.length ? mapNormWR(recs) : null;
@@ -2472,7 +2483,7 @@
 
     const predVersion = () => {
         const v = settings.predVer;
-        return v !== '' && v != null && stats.recs.some(r => r.ver === Number(v)) ? Number(v) : stats.main;
+        return v !== '' && v != null && stats.recs.some(r => r.ver === Number(v)) ? Number(v) : stats.main ?? stats.latest;
     };
 
     function buildPairPredictor(field, games, mineId) {
@@ -3484,14 +3495,17 @@
 }
 .fpt-ladder-tbl tbody td { padding-top: 5px !important; padding-bottom: 5px !important; }
 .fpt-th-vs { margin-left: 10px; font-weight: 500; color: var(--muted-foreground); opacity: .8; font-size: 10.5px; }
+.fpt-th-vs-hdr { text-align: right; font-size: 10.5px; font-weight: 600; color: var(--muted-foreground); width: 44px; padding-right: 8px; }
 .fpt-vs-cell {
-  display: inline-block; min-width: 28px; margin-left: 8px;
+  display: inline-block; min-width: 44px; margin-left: 10px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600;
   font-variant-numeric: tabular-nums; text-align: right; color: var(--muted-foreground);
 }
 .fpt-cat-rank { font-weight: 700; color: var(--foreground); margin-right: 4px; }
 .fpt-is-filtered { font-size: 11px; }
-.fpt-act-td { width: auto !important; min-width: 82px; white-space: nowrap; }
+.fpt-act-hdr { text-align: center; width: 40px; font-size: 10.5px; color: var(--muted-foreground); padding-right: 6px; white-space: nowrap; }
+.fpt-act-hdr .fpt-act-t { cursor: default; }
+.fpt-act-td { width: auto !important; min-width: 64px; white-space: nowrap; padding-right: 6px !important; }
 .fpt-qchal { display: inline-flex; align-items: center; gap: 3px; margin-right: 4px; vertical-align: middle; }
 .fpt-ibtn {
   display: inline-flex; align-items: center; justify-content: center;
