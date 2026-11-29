@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         secret pantheon tech (FCL)
 // @namespace    prominence-chan/fcl
-// @version      2026-11-29.1
+// @version      2026-11-29.2
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js
@@ -1712,33 +1712,89 @@
                 let cursor = null, done = false, busy = false;
                 const more = h('button', { type: 'button', class: CLS.select, style: 'align-self:flex-start' }, 'Load more');
                 more.addEventListener('click', () => loadH2H());
+                // Rows are built exactly like the site's own match history rows (same grid/classes), us on the left,
+                // tinted from our side; the native-list enhancer then adds versions + run folding to them too.
                 const agoTxt = t => {
-                    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
-                    return m < 60 ? `${m}m` : m < 2880 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
+                    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+                    return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
                 };
+                const crown = () => {
+                    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                    svg.setAttribute('viewBox', '0 0 24 24');
+                    svg.setAttribute('width', '24'); svg.setAttribute('height', '24'); svg.setAttribute('fill', 'currentColor');
+                    svg.setAttribute('class', 'remixicon size-3 text-yellow-500 shrink-0');
+                    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+                    path.setAttribute('d', 'M2.00488 19H22.0049V21H2.00488V19ZM2.00488 5L7.00488 8L12.0049 2L17.0049 8L22.0049 5V17H2.00488V5Z');
+                    svg.append(path);
+                    return svg;
+                };
+                // borrow each team's native name styling (rank colour/effect) from any native row on the page
+                const teamStyle = tid => {
+                    for (const a of document.querySelectorAll(`main a[href="/team/${tid}"]`)) {
+                        if (a.closest('[data-fpt-card]') || !a.closest('a[href^="/match/"]')) continue;
+                        return { class: a.className, style: a.getAttribute('style') };
+                    }
+                    return { class: 'truncate font-medium hover:underline', style: null };
+                };
+                function nativeH2HRow(m) {
+                    const weA = m.teamAId === mine.teamId;
+                    const side = a => ({
+                        id: a ? m.teamAId : m.teamBId,
+                        name: (a ? m.teamAName : m.teamBName) || '?',
+                        score: (a ? m.scoreA : m.scoreB) ?? 0,
+                        before: a ? m.ratingABefore : m.ratingBBefore,
+                        now: a ? m.teamARating : m.teamBRating,
+                        games: a ? m.teamAMatchesPlayed : m.teamBMatchesPlayed,
+                        delta: a ? m.eloDeltaA : m.eloDeltaB,
+                    });
+                    const L = side(weA), R = side(!weA);
+                    const done = m.status === 'complete';
+                    const unrated = m.rated === false || m.triggeredBy === 'unrated';
+                    const tint = !done || !m.winnerId ? '' : m.winnerId === L.id ? ' bg-green-500/8' : ' bg-red-500/8';
+                    const rating = x => {
+                        const r = x.before ?? x.now;
+                        return r == null ? null : h('span', { class: 'font-mono tabular-nums font-semibold text-muted-foreground text-[10px] shrink-0', title: `${Math.round(r)} Elo${x.games != null ? ` (${x.games} matches)` : ''}` }, String(Math.round(r)));
+                    };
+                    const name = x => {
+                        const st = teamStyle(x.id);
+                        return h('span', { class: 'inline-flex items-center gap-1 min-w-0' },
+                            h('a', { href: `/team/${x.id}`, class: st.class, style: st.style, onclick: e => { e.stopPropagation(); spaNav(`/team/${x.id}`, e); } }, x.name));
+                    };
+                    const delta = (x, left) => !done || unrated || x.delta == null ? h('span')
+                        : h('span', { class: `tabular-nums font-mono text-[10px] font-medium ${left ? 'text-right' : 'text-left'} px-1 ${x.delta >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}` },
+                            `${x.delta >= 0 ? '+' : ''}${Math.round(x.delta)}`);
+                    const t = parseTs(m.completedAt || m.createdAt);
+                    return h('a', {
+                        href: `/match/${m.id}`,
+                        class: `group grid ${NATIVE_ROW_GRID} items-center gap-0 px-2 py-1.5 text-xs border-b last:border-b-0 hover:bg-muted/50 transition-colors${tint}`,
+                        onclick: e => spaNav(`/match/${m.id}`, e),
+                    },
+                        h('div', { class: 'flex items-center gap-1.5 min-w-0 justify-end' }, done && m.winnerId === L.id ? crown() : null, name(L), rating(L)),
+                        delta(L, true),
+                        h('span', { class: 'text-xs font-mono font-semibold tabular-nums w-10 text-center' }, done ? `${L.score}-${R.score}` : (m.status || '…')),
+                        delta(R, false),
+                        h('div', { class: 'flex items-center gap-1.5 min-w-0' }, rating(R), name(R), done && m.winnerId === R.id ? crown() : null),
+                        h('div', { class: 'flex items-center justify-end gap-1 min-w-0' },
+                            unrated ? h('span', { class: 'shrink-0 rounded bg-muted/50 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground/60', title: 'Unrated match — no rating change' }, 'Unrated') : null,
+                            h('span', { class: 'text-muted-foreground/60 text-right text-xs whitespace-nowrap overflow-hidden' }, t ? agoTxt(t) : '')),
+                    );
+                }
                 function paintH2H() {
                     let w = 0, l = 0;
-                    const rows = h2h.map(m => {
+                    for (const m of h2h) {
+                        if (m.status !== 'complete') continue;
                         const weA = m.teamAId === mine.teamId;
-                        const us = weA ? (m.scoreA ?? 0) : (m.scoreB ?? 0), them = weA ? (m.scoreB ?? 0) : (m.scoreA ?? 0);
-                        const uv = weA ? m.teamAVersion : m.teamBVersion, tv = weA ? m.teamBVersion : m.teamAVersion;
-                        if (m.status === 'complete') { w += us; l += them; }
-                        const t = parseTs(m.completedAt || m.createdAt);
-                        return [
-                            t ? agoTxt(t) : '',
-                            uv != null ? `v${uv}` : '–',
-                            h('a', { href: `/match/${m.id}`, class: CLS.link, onclick: e => spaNav(`/match/${m.id}`, e) }, m.status === 'complete' ? `${us}-${them}` : (m.status || '…')),
-                            tv != null ? `v${tv}` : '–',
-                            m.rated === false || m.triggeredBy === 'unrated' ? 'unrated' : 'rated',
-                        ];
-                    });
+                        w += weA ? (m.scoreA ?? 0) : (m.scoreB ?? 0);
+                        l += weA ? (m.scoreB ?? 0) : (m.scoreA ?? 0);
+                    }
                     setText(iMeta, h2h.length ? `${h2h.length} matches, ${w}-${l} in games` : '');
                     ic.body.replaceChildren(
-                        rows.length
-                            ? dataTable([{ label: 'When' }, { label: 'Us', num: true }, { label: 'Score', num: true }, { label: 'Them', num: true }, { label: 'Type' }], rows)
+                        h2h.length
+                            ? h('div', { class: 'border rounded-md max-h-[60vh] overflow-y-auto' }, h2h.map(nativeH2HRow))
                             : emptyMsg(busy ? 'Loading…' : `No matches between your team and ${teamName} yet.`),
-                        ...(done || !rows.length ? [] : [more]),
+                        ...(done || !h2h.length ? [] : [more]),
                     );
+                    scanMatchLists();
                 }
                 async function loadH2H() {
                     if (busy || done) return;
@@ -1746,6 +1802,7 @@
                     try {
                         const d = await fetchMatchesHistory({ cursor, limit: 25, teamIdsLeft: [mine.teamId], teamIdsRight: [teamId] });
                         if (dead) return;
+                        harvestAndNotify(d.matches);
                         const seen = new Set(h2h.map(m => m.id));
                         h2h.push(...d.matches.filter(m => !seen.has(m.id) && [m.teamAId, m.teamBId].includes(teamId)));
                         cursor = d.nextCursor;
@@ -2809,6 +2866,8 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
     // Optional test hook when explicitly requested by automated test harness
     if (typeof globalThis !== 'undefined' && globalThis.__FPT_TEST_HOOK__) {
         globalThis.__FPT_EXPORTS__ = {
+            rpc,
+            fetchMatchesHistory,
             encodeSerovalPayload,
             decodeSerovalResponse,
             parseHashesFromMainSource,
