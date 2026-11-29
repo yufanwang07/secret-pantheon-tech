@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         secret pantheon tech (FCL)
 // @namespace    prominence-chan/fcl
-// @version      2026-11-28.1
+// @version      2026-11-28.2
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js
@@ -1349,7 +1349,6 @@
 
     // Insert/refresh the vs column; returns { headCount, rows: [{ cells, ok }] } so callers/tests can verify alignment.
     function paintLadderTable(table, idx, myTeamId) {
-        setAttr(table, 'data-fpt-dense', '');
         const headRow = table.tHead?.rows?.[0];
         const tbody = table.tBodies?.[0];
         if (!headRow || !tbody) return null;
@@ -1646,6 +1645,64 @@
 
             leftCol.append(tc.el, mc.el, uc.el);
             added.push(tc.el, mc.el, uc.el);
+
+            // Matches of interest: every match between us and this team (opponent pages only)
+            if (!isOwn && mine.teamId) {
+                const ic = nativeCard(refCard, 'Matches of interest');
+                const iMeta = h('span', { class: CLS.meta });
+                ic.ctl.append(iMeta);
+                const h2h = [];
+                let cursor = null, done = false, busy = false;
+                const more = h('button', { type: 'button', class: CLS.select, style: 'align-self:flex-start' }, 'Load more');
+                more.addEventListener('click', () => loadH2H());
+                const agoTxt = t => {
+                    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+                    return m < 60 ? `${m}m` : m < 2880 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
+                };
+                function paintH2H() {
+                    let w = 0, l = 0;
+                    const rows = h2h.map(m => {
+                        const weA = m.teamAId === mine.teamId;
+                        const us = weA ? (m.scoreA ?? 0) : (m.scoreB ?? 0), them = weA ? (m.scoreB ?? 0) : (m.scoreA ?? 0);
+                        const uv = weA ? m.teamAVersion : m.teamBVersion, tv = weA ? m.teamBVersion : m.teamAVersion;
+                        if (m.status === 'complete') { w += us; l += them; }
+                        const t = parseTs(m.completedAt || m.createdAt);
+                        return [
+                            t ? agoTxt(t) : '',
+                            uv != null ? `v${uv}` : '–',
+                            h('a', { href: `/match/${m.id}`, class: CLS.link, onclick: e => spaNav(`/match/${m.id}`, e) }, m.status === 'complete' ? `${us}-${them}` : (m.status || '…')),
+                            tv != null ? `v${tv}` : '–',
+                            m.rated === false || m.triggeredBy === 'unrated' ? 'unrated' : 'rated',
+                        ];
+                    });
+                    setText(iMeta, h2h.length ? `${h2h.length} matches, ${w}-${l} in games` : '');
+                    ic.body.replaceChildren(
+                        rows.length
+                            ? dataTable([{ label: 'When' }, { label: 'Us', num: true }, { label: 'Score', num: true }, { label: 'Them', num: true }, { label: 'Type' }], rows)
+                            : emptyMsg(busy ? 'Loading…' : `No matches between your team and ${teamName} yet.`),
+                        ...(done || !rows.length ? [] : [more]),
+                    );
+                }
+                async function loadH2H() {
+                    if (busy || done) return;
+                    busy = true;
+                    try {
+                        const d = await fetchMatchesHistory({ cursor, limit: 25, teamIdsLeft: [mine.teamId], teamIdsRight: [teamId] });
+                        if (dead) return;
+                        const seen = new Set(h2h.map(m => m.id));
+                        h2h.push(...d.matches.filter(m => !seen.has(m.id) && [m.teamAId, m.teamBId].includes(teamId)));
+                        cursor = d.nextCursor;
+                        done = !cursor || !d.matches.length;
+                    } catch { done = true; }
+                    busy = false;
+                    if (!dead) paintH2H();
+                }
+                const rightCol = grid.children[1];
+                rightCol.prepend(ic.el);
+                added.push(ic.el);
+                busy = true; paintH2H(); busy = false;
+                loadH2H();
+            }
             const paintAll = () => { if (!dead) { paintTurrets(); paintMaps(); paintMatchups(); } };
             paintAll();
             const onStats = () => { if (!dead) paintMaps(); };
@@ -2647,12 +2704,10 @@
         const style = document.createElement('style');
         style.id = 'fpt-style';
         style.textContent = `
-a[data-fpt-row] { padding-top: 2px !important; padding-bottom: 2px !important; }
 [data-fpt-fold="hidden"] { display: none !important; }
 [data-fpt-run] { cursor: pointer; }
 table[data-fpt-dense] > thead > tr > th { height: 1.75rem !important; padding-top: 0 !important; padding-bottom: 0 !important; }
 table[data-fpt-dense] > tbody > tr > td { padding-top: 2px !important; padding-bottom: 2px !important; }
-table[data-fpt-dense] .line-clamp-2 { -webkit-line-clamp: 1 !important; line-clamp: 1 !important; }
 main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
 `;
         (document.head || document.documentElement).append(style);
