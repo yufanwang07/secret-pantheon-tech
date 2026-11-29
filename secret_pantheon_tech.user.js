@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         secret pantheon tech (FCL)
 // @namespace    prominence-chan/fcl
-// @version      2026-11-28.2
+// @version      2026-11-29.1
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js
@@ -446,6 +446,28 @@
     const teamVer = new Map(Object.entries(loadJSON(LS + 'teamver-v1', {}) || {}));
     let teamVerDirty = false;
 
+    // matchId -> { [teamId]: version }; only ever gains non-null values, persisted so versions never flicker away
+    const matchVer = new Map(Object.entries(loadJSON(LS + 'matchver-v1', {}) || {}));
+    let matchVerDirty = false;
+    function noteMatchVer(m) {
+        if (!m?.id) return;
+        const cur = matchVer.get(m.id) || {};
+        let changed = false;
+        for (const [tid, v] of [[m.teamAId, m.teamAVersion], [m.teamBId, m.teamBVersion]]) {
+            if (!tid || v == null || !Number.isFinite(Number(v)) || cur[tid] === Number(v)) continue;
+            cur[tid] = Number(v);
+            changed = true;
+        }
+        if (changed) { matchVer.delete(m.id); matchVer.set(m.id, cur); matchVerDirty = true; }
+    }
+    function saveMatchVer() {
+        if (!matchVerDirty) return;
+        matchVerDirty = false;
+        while (matchVer.size > 4000) matchVer.delete(matchVer.keys().next().value);
+        saveJSON(LS + 'matchver-v1', Object.fromEntries(matchVer));
+    }
+    const verOf = (matchId, teamId) => (matchId && teamId ? matchVer.get(matchId)?.[teamId] : null) ?? null;
+
     function noteTeamVer(teamId, ver, t) {
         if (!teamId || ver == null || !Number.isFinite(Number(ver))) return;
         const cur = teamVer.get(teamId);
@@ -475,7 +497,14 @@
         }
         if (isMatchLike(val)) {
             const prev = matchCache.get(val.id);
-            matchCache.set(val.id, prev ? Object.assign({}, prev, val) : val);
+            let merged = val;
+            if (prev) {
+                // never let a later, thinner payload (live poll etc.) blank out fields we already know
+                merged = Object.assign({}, prev);
+                for (const k of Object.keys(val)) if (val[k] != null) merged[k] = val[k];
+            }
+            matchCache.set(val.id, merged);
+            noteMatchVer(merged);
             if (val.status === 'complete' || val.status === 'running') {
                 const t = parseTs(val.completedAt || val.startedAt || val.createdAt);
                 noteTeamVer(val.teamAId, val.teamAVersion, t);
@@ -498,6 +527,7 @@
         setTimeout(() => {
             harvestNotifyQueued = false;
             saveTeamVer();
+            saveMatchVer();
             matchCacheListeners.forEach(fn => { try { fn(); } catch { } });
         }, 50);
     }
@@ -528,16 +558,17 @@
     const detailQueue = [];
     const detailRequested = new Set();
     let detailWorkers = 0;
-    const DETAIL_CAP = 80;
+    const DETAIL_CAP = 600;
     function requestMatchDetail(id) {
-        if (matchCache.has(id) || detailRequested.has(id) || detailRequested.size >= DETAIL_CAP) return;
+        if (detailRequested.has(id) || detailRequested.size >= DETAIL_CAP) return;
         detailRequested.add(id);
         detailQueue.push(id);
         while (detailWorkers < 2 && detailQueue.length) {
             detailWorkers++;
             (async () => {
                 for (let mid; (mid = detailQueue.shift());) {
-                    try { harvestAndNotify(await rpc('matchDetail', { matchId: mid })); } catch { }
+                    try { harvestAndNotify(await rpc('matchDetail', { matchId: mid })); }
+                    catch { setTimeout(() => detailRequested.delete(mid), 30e3); }
                 }
             })().finally(() => { detailWorkers--; });
         }
@@ -1136,6 +1167,11 @@
     const isUnrated = m => m.rated === false || m.triggeredBy === 'unrated';
     const matchPairKey = m => [m.teamAId || '', m.teamBId || ''].sort().join('|');
 
+    // Fold only when both teams ran the exact same bot versions in both matches (unknown versions never fold)
+    const verKey = m => (m.teamAVersion == null || m.teamBVersion == null) ? null
+        : [`${m.teamAId}:${m.teamAVersion}`, `${m.teamBId}:${m.teamBVersion}`].sort().join('|');
+    const sameVersions = (a, b) => { const ka = verKey(a); return ka != null && ka === verKey(b); };
+
     function withinRunGap(a, b) {
         const ta = parseTs(a.completedAt || a.createdAt), tb = parseTs(b.completedAt || b.createdAt);
         return !ta || !tb || Math.abs(ta - tb) < RUN_GAP_MS;
@@ -1150,6 +1186,7 @@
                 && isUnrated(m) && isUnrated(prevLast)
                 && m.status === 'complete' && prevLast.status === 'complete'
                 && matchPairKey(m) === matchPairKey(prevLast)
+                && sameVersions(m, prevLast)
                 && withinRunGap(prevLast, m);
             if (canFold) prev.matches.push(m);
             else out.push({ matches: [m] });
@@ -1187,28 +1224,47 @@
             status: m ? m.status : (sm ? 'complete' : 'other'),
             teamAId: m?.teamAId ?? linkTeamId(sideA?.querySelector('a[href^="/team/"]')),
             teamBId: m?.teamBId ?? linkTeamId(sideB?.querySelector('a[href^="/team/"]')),
-            teamAName: m?.teamAName ?? sideA?.querySelector('a[href^="/team/"]')?.textContent?.trim() ?? '',
-            teamBName: m?.teamBName ?? sideB?.querySelector('a[href^="/team/"]')?.textContent?.trim() ?? '',
-            teamAVersion: m?.teamAVersion ?? null,
-            teamBVersion: m?.teamBVersion ?? null,
-            scoreA: m ? (m.scoreA ?? 0) : (sm ? Number(sm[1]) : 0),
-            scoreB: m ? (m.scoreB ?? 0) : (sm ? Number(sm[2]) : 0),
+            teamAName: sideA?.querySelector('a[href^="/team/"]')?.textContent?.trim() || m?.teamAName || '',
+            teamBName: sideB?.querySelector('a[href^="/team/"]')?.textContent?.trim() || m?.teamBName || '',
+            teamAVersion: null,
+            teamBVersion: null,
+            // DOM order (left/right) so scores line up with the DOM-ordered team ids below
+            scoreA: sm ? Number(sm[1]) : (m ? (m.scoreA ?? 0) : 0),
+            scoreB: sm ? Number(sm[2]) : (m ? (m.scoreB ?? 0) : 0),
             winnerId: m?.winnerId ?? null,
             completedAt: m ? (m.completedAt || m.createdAt || null) : null,
+            ...rowVersions(id, m, sideA, sideB),
         };
     }
 
-    function paintRowVersion(side, ver) {
+    // Versions keyed by team id (the site can flip sides, e.g. "my team left"), DOM side order wins
+    function rowVersions(id, m, sideA, sideB) {
+        const lid = linkTeamId(sideA?.querySelector('a[href^="/team/"]')) ?? m?.teamAId ?? null;
+        const rid = linkTeamId(sideB?.querySelector('a[href^="/team/"]')) ?? m?.teamBId ?? null;
+        const fromCache = tid => !m || !tid ? null : tid === m.teamAId ? (m.teamAVersion ?? null) : tid === m.teamBId ? (m.teamBVersion ?? null) : null;
+        const lv = fromCache(lid) ?? verOf(id, lid), rv = fromCache(rid) ?? verOf(id, rid);
+        return {
+            teamAId: lid, teamBId: rid,
+            teamAVersion: lv != null ? Number(lv) : null,
+            teamBVersion: rv != null ? Number(rv) : null,
+            leftVer: lv != null ? Number(lv) : null,
+            rightVer: rv != null ? Number(rv) : null,
+        };
+    }
+
+    function paintRowVersion(side, ver, mid, before = false) {
         if (!side) return;
         let el = side.querySelector(':scope > [data-fpt-ver]');
-        if (ver == null) { if (el) el.remove(); return; }
+        if (ver == null) { if (el && el.getAttribute('data-fpt-ver') !== String(mid)) el.remove(); return; } // unknown for now: keep whatever we painted before rather than blinking out
         const link = side.querySelector('a[href^="/team/"]');
         let anchor = link;
         while (anchor && anchor.parentElement && anchor.parentElement !== side) anchor = anchor.parentElement;
         if (!anchor || anchor.parentElement !== side) { if (el) el.remove(); return; }
         if (!el) el = h('span', { class: 'text-[10px] font-mono tabular-nums text-muted-foreground/60 shrink-0', 'data-fpt-ver': '' });
+        setAttr(el, 'data-fpt-ver', String(mid));
         setText(el, `v${ver}`);
-        if (anchor.nextElementSibling !== el) anchor.after(el);
+        if (before) { if (anchor.previousElementSibling !== el) anchor.before(el); }
+        else if (anchor.nextElementSibling !== el) anchor.after(el);
     }
 
     function runSummary(recs) {
@@ -1235,9 +1291,9 @@
         for (const row of rows) {
             setAttr(row, 'data-fpt-row', '');
             const rec = rowRecord(row);
-            if (!rec.cached && rec.id) requestMatchDetail(rec.id);
-            paintRowVersion(row.children[0], rec.teamAVersion);
-            paintRowVersion(row.children[4], rec.teamBVersion);
+            if (rec.id && (rec.leftVer == null || rec.rightVer == null) && (rec.status === 'complete' || !rec.cached)) requestMatchDetail(rec.id);
+            paintRowVersion(row.children[0], rec.leftVer, rec.id, true);
+            paintRowVersion(row.children[4], rec.rightVer, rec.id);
             recs.push(rec);
         }
         const runs = settings.foldRuns ? foldRuns(recs) : recs.map(r => ({ matches: [r] }));
@@ -1302,7 +1358,8 @@
                 hk.queued = true;
                 requestAnimationFrame(() => { hk.queued = false; if (c.isConnected) enhanceMatchList(c); });
             });
-            hk.mo.observe(c, { childList: true });
+            // subtree: React re-renders a row's insides (or reuses a row for another match) without touching the list itself
+            hk.mo.observe(c, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
             listHooks.set(c, hk);
             enhanceMatchList(c);
         }
