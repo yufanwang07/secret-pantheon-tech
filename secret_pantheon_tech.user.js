@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         secret pantheon tech (FCL)
 // @namespace    prominence-chan/fcl
-// @version      2026-11-29.2
+// @version      2026-12-01.1
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js
@@ -80,6 +80,7 @@
         foldRuns: true,
         statsScope: 'latest',
         statsKind: 'all',
+        hideBooks: true,
         turretWindow: 50,
         turretKind: 'all',
         matchupSpan: '24h',
@@ -1086,7 +1087,7 @@
         const all = list || stats.recs;
         const now = Date.now();
         const rs = all.filter(r => r.opp === oppId && (ver == null || r.ver === ver) && now - r.t < H2H_WINDOW);
-        return filterOppLatest(rs, oppId);
+        return dropBooks(filterOppLatest(rs, oppId));
     }
 
     // opp -> recs (our version `ver`, their latest version, last 7d) for every opponent at once
@@ -1099,13 +1100,37 @@
             if (!arr) by.set(r.opp, (arr = []));
             arr.push(r);
         }
-        for (const [opp, rs] of by) by.set(opp, filterOppLatest(rs, opp));
+        for (const [opp, rs] of by) by.set(opp, dropBooks(filterOppLatest(rs, opp)));
         return by;
     }
 
+    // Book maps: an opponent that hardcodes a map wins it the same way every time (titanium race to turn 1000),
+    // so those games say nothing about the bot. Auto-detected per opponent+map from the last 7 days:
+    // >= 3 games, we won none, and every one went the full 1000 turns on titanium.
+    let bookCache = { n: -1, keys: new Set() };
+    function bookKeys() {
+        const list = stats.recs;
+        if (bookCache.n === list.length) return bookCache.keys;
+        const now = Date.now(), agg = new Map();
+        for (const r of list) {
+            if (!r.opp || now - r.t >= H2H_WINDOW) continue;
+            const k = `${r.opp}|${r.map}`;
+            let a = agg.get(k);
+            if (!a) agg.set(k, (a = { n: 0, w: 0, ti: true }));
+            a.n++; a.w += r.res;
+            if (r.cond !== 'titanium_collected' || r.turns !== 1000) a.ti = false;
+        }
+        const keys = new Set();
+        for (const [k, a] of agg) if (a.n >= 3 && a.w === 0 && a.ti) keys.add(k);
+        bookCache = { n: list.length, keys };
+        return keys;
+    }
+    const isBook = r => bookKeys().has(`${r.opp}|${r.map}`);
+    const dropBooks = rs => (settings.hideBooks ? rs.filter(r => !isBook(r)) : rs);
+
     function statsScope(recs) {
         const sc = settings.statsScope || 'latest';
-        let out = recs;
+        let out = dropBooks(recs);
         if (settings.statsKind && settings.statsKind !== 'all') out = out.filter(r => r.kind === settings.statsKind);
         const ov = ourVer();
         if (sc === 'latest' && ov != null) out = out.filter(r => r.ver === ov);
@@ -1887,6 +1912,7 @@
                 ['12h', 'last 12h'], ['24h', 'last 24h'], ['7d', 'last 7 days'], ['all', 'all loaded (14d)'],
             ], settings.statsScope || 'latest', v => { settings.statsScope = v; saveSettings(); paint(); }),
             selectEl([['all', 'all kinds'], ['rated', 'rated'], ['unrated', 'unrated']], settings.statsKind || 'all', v => { settings.statsKind = v; saveSettings(); paint(); }),
+            selectEl([['hide', 'hide book maps'], ['show', 'include book maps']], settings.hideBooks ? 'hide' : 'show', v => { settings.hideBooks = v === 'hide'; saveSettings(); paint(); }),
         );
         const titleEl = h('h2', { class: CLS.h2 }, 'Statistics');
         const body = h('div', { class: CLS.wrapRow }, emptyMsg('Loading…'));
@@ -1911,7 +1937,8 @@
                 const s = isPair ? mapNormWR(recs) : normWR(recs);
                 setText(meta, `${pct(s.wr)} ${isPair ? 'map-normalized' : 'normalized'} win rate, raw ${pct(s.raw)}, ${s.n} games`
                     + (!isPair && s.opps ? `, ${s.opps} opponents` : '')
-                    + (!isPair && settings.statsScope === 'latest' && ov != null ? `, v${ov}` : ''));
+                    + (!isPair && settings.statsScope === 'latest' && ov != null ? `, v${ov}` : '')
+                    + (!isPair && settings.hideBooks && bookKeys().size ? `, ${bookKeys().size} book map${bookKeys().size === 1 ? '' : 's'} hidden` : ''));
             }
             if (!recs.length) {
                 body.replaceChildren(emptyMsg(!isPair && stats.busy ? 'Loading match games…' : 'No games in this scope.'));
