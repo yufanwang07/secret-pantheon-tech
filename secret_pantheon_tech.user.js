@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         secret pantheon tech (FCL)
 // @namespace    prominence-chan/fcl
-// @version      2026-12-01.1
+// @version      2026-12-01.2
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js
@@ -106,6 +106,11 @@
         bookManual: {},   // 'oppId|map' -> true (force book) / false (never book)
     }, loadJSON(LS + 'settings', {}));
     if (!settings.bookManual || typeof settings.bookManual !== 'object') settings.bookManual = {};
+    // 2026-12-01.1 shipped this toggle as `hideBooks`: carry an explicit "include" choice over
+    if ('hideBooks' in settings) {
+        if (settings.hideBooks === false && !('hideBook' in (loadJSON(LS + 'settings', {}) || {}))) settings.hideBook = false;
+        delete settings.hideBooks;
+    }
     const saveSettings = () => saveJSON(LS + 'settings', settings);
 
     // ---------------------------------------------------------------- Seroval codec (TanStack Start _serverFn wire format)
