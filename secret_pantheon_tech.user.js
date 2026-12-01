@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         secret pantheon tech (FCL)
 // @namespace    prominence-chan/fcl
-// @version      2026-11-29.2
+// @version      2026-12-01.1
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js
@@ -17,7 +17,12 @@
     const GAMES_PER_MATCH = 7;
     const LADDER_TTL_MS = 5 * 60 * 1000;
     const MAPS_TTL_MS = 10 * 60 * 1000;
-    const STATS_TTL_MS = 2 * 60 * 1000;
+    const STATS_TTL_MS = 15 * 1000;
+    const GAMES_CONC = 8;              // match-games requests in flight at once
+    const POLL_MS = 20 * 1000;         // new-match poll while a stats page is open and the tab is visible
+    const POLL_LIVE_MS = 6 * 1000;     // ...while one of our matches is queued/running
+    const BOOK_MIN_GAMES = 3;          // auto-flag (opp, oppVer, map) as book after this many identical losses
+    const BOOK_TURNS = 1000;
     const H2H_WINDOW = 7 * 864e5;
     const FIELD_H2H_SPAN = 7 * 864e5;
     const FIELD_H2H_TTL = 3 * 36e5;
@@ -41,6 +46,12 @@
         timeout: 'Timeout',
         crash: 'Crash',
         error: 'Error',
+        resigned: 'Resigned',
+        resources: 'Resource victory',
+        titanium_collected: 'Titanium collected',
+        harvesters: 'Harvesters',
+        titanium_stored: 'Titanium stored',
+        coinflip: 'Coinflip',
     };
     const WINDOWS = { '1h': 36e5, '3h': 3 * 36e5, '12h': 12 * 36e5, '24h': 864e5, '2d': 2 * 864e5, '7d': 7 * 864e5 };
 
@@ -91,7 +102,10 @@
         predFrom: 16,
         predLive: true,
         predVer: '',
+        hideBook: true,
+        bookManual: {},   // 'oppId|map' -> true (force book) / false (never book)
     }, loadJSON(LS + 'settings', {}));
+    if (!settings.bookManual || typeof settings.bookManual !== 'object') settings.bookManual = {};
     const saveSettings = () => saveJSON(LS + 'settings', settings);
 
     // ---------------------------------------------------------------- Seroval codec (TanStack Start _serverFn wire format)
@@ -356,13 +370,23 @@
         hashesPromise = (async () => {
             const out = { ...DEFAULT_HASHES };
             try {
-                const script = [...document.querySelectorAll('script[type="module"][src*="/assets/main-"]')]
-                    .find(s => /\/assets\/main-[^/]+\.js/.test(s.getAttribute('src') || ''));
-                const mainSrcUrl = script?.getAttribute('src');
+                const findMain = () => [...document.querySelectorAll('script[type="module"][src*="/assets/main-"]')]
+                    .find(s => /\/assets\/main-[^/]+\.js/.test(s.getAttribute('src') || ''))?.getAttribute('src');
+                let mainSrcUrl = findMain();
+                // persisted per bundle URL, so a new tab/session doesn't re-download and re-scan the 1.9 MB bundle
+                const cached = loadJSON(LS + 'hashes-v2', null);
+                // at document-start the bundle tag isn't parsed yet: use last session's hashes now, re-validate once it is
+                if (!mainSrcUrl && document.readyState === 'loading') {
+                    const recheck = new Promise(r => document.addEventListener('DOMContentLoaded', r, { once: true }));
+                    if (cached?.h) {
+                        recheck.then(() => { if (findMain() !== cached.src) { hashesPromise = null; getHashes(); } });
+                        return Object.assign(out, cached.h);
+                    }
+                    await recheck;
+                    mainSrcUrl = findMain();
+                }
                 if (!mainSrcUrl) return out;
-                const cacheKey = LS + 'hashes:' + mainSrcUrl;
-                const cached = sessionStorage.getItem(cacheKey);
-                if (cached) return Object.assign(out, JSON.parse(cached));
+                if (cached?.src === mainSrcUrl && cached.h) return Object.assign(out, cached.h);
 
                 const base = mainSrcUrl.replace(/[^/]+$/, '');
                 const mainSrc = await origFetch(mainSrcUrl, { credentials: 'same-origin' }).then(r => r.ok ? r.text() : '');
@@ -388,7 +412,7 @@
                         Object.assign(out, parseChallengeChunkHashes(aSrc));
                     })().catch(() => { }),
                 ]);
-                try { sessionStorage.setItem(cacheKey, JSON.stringify(out)); } catch { }
+                saveJSON(LS + 'hashes-v2', { src: mainSrcUrl, h: out });
             } catch { }
             return out;
         })();
@@ -505,6 +529,10 @@
             }
             matchCache.set(val.id, merged);
             noteMatchVer(merged);
+            if (prev && prev.status !== 'complete' && merged.status === 'complete' && stats.teamId
+                && (merged.teamAId === stats.teamId || merged.teamBId === stats.teamId) && !stats.seenMatches.has(merged.id)) {
+                queueQuickSync(merged.id);
+            }
             if (val.status === 'complete' || val.status === 'running') {
                 const t = parseTs(val.completedAt || val.startedAt || val.createdAt);
                 noteTeamVer(val.teamAId, val.teamAVersion, t);
@@ -681,14 +709,120 @@
         return p;
     }
 
+    // Games of a completed match never change: keep them in IndexedDB keyed by match id (memory-only fallback).
+    const gamesDB = (() => {
+        let dbp = null;
+        const open = () => dbp ??= new Promise(res => {
+            try {
+                if (typeof indexedDB === 'undefined' || !indexedDB) return res(null);
+                const req = indexedDB.open('fcl-spt', 1);
+                req.onupgradeneeded = () => { try { req.result.createObjectStore('games'); } catch { } };
+                req.onsuccess = () => res(req.result);
+                req.onerror = () => res(null);
+                req.onblocked = () => res(null);
+            } catch { res(null); }
+        });
+        const pending = new Map();
+        let flushQueued = false;
+        async function flush() {
+            flushQueued = false;
+            const db = await open();
+            if (!db || !pending.size) { pending.clear(); return; }
+            const batch = [...pending]; pending.clear();
+            try {
+                const tx = db.transaction('games', 'readwrite');
+                const st = tx.objectStore('games');
+                for (const [k, v] of batch) st.put(v, k);
+            } catch { }
+        }
+        return {
+            async get(id) {
+                if (pending.has(id)) return pending.get(id);
+                const db = await open();
+                if (!db) return null;
+                return new Promise(res => {
+                    try {
+                        const rq = db.transaction('games', 'readonly').objectStore('games').get(id);
+                        rq.onsuccess = () => res(rq.result ?? null);
+                        rq.onerror = () => res(null);
+                    } catch { res(null); }
+                });
+            },
+            put(id, val) {
+                pending.set(id, val);
+                if (!flushQueued) { flushQueued = true; setTimeout(flush, 300); }
+            },
+        };
+    })();
+
+    // Keep every primitive field (so per-game score/titanium fields, if the API ever sends them, survive the cache)
+    // plus the turret maps; drop long strings like replay keys.
+    function compactGame(g) {
+        const o = {};
+        for (const [k, v] of Object.entries(g || {})) {
+            if (v == null) continue;
+            if (typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.length <= 64 && !/s3key/i.test(k))) o[k] = v;
+            else if (v instanceof Date) o[k] = v.toISOString();
+            else if (/^turrets[AB]$/.test(k) && typeof v === 'object') o[k] = v;
+            else if (typeof v === 'object' && /stat|score|result|titan|resource|final/i.test(k)) {
+                try { if (JSON.stringify(v).length <= 600) o[k] = v; } catch { }
+            }
+        }
+        return o;
+    }
+
+    const gameKeysSeen = new Set(loadJSON(LS + 'gamekeys', []) || []);
+    function noteGameKeys(games) {
+        let added = false;
+        for (const g of games) for (const k of Object.keys(g || {})) if (!gameKeysSeen.has(k)) { gameKeysSeen.add(k); added = true; }
+        if (added) saveJSON(LS + 'gamekeys', [...gameKeysSeen]);
+    }
+
+    const net = { matchGames: 0, history: 0 };
     const matchGamesMem = new Map();
-    function getMatchGames(matchId) {
+    // persist=true only for completed matches (games of a running match are still changing)
+    function getMatchGames(matchId, persist = true) {
         if (matchGamesMem.has(matchId)) return matchGamesMem.get(matchId);
-        const p = rpc('matchGames', { matchId })
-            .then(g => Array.isArray(g) ? g : [])
-            .catch(() => []);
+        const p = (async () => {
+            if (persist) {
+                const hit = await gamesDB.get(matchId);
+                if (Array.isArray(hit) && hit.length) return hit;
+            }
+            net.matchGames++;
+            const g = await rpc('matchGames', { matchId });
+            const list = Array.isArray(g) ? g : [];
+            noteGameKeys(list);
+            const games = list.map(compactGame);
+            if (persist && games.length) gamesDB.put(matchId, games);
+            return games;
+        })().catch(() => []).then(games => {
+            if (!games.length) matchGamesMem.delete(matchId);   // failed/empty: allow a retry next sync
+            return games;
+        });
         matchGamesMem.set(matchId, p);
+        while (matchGamesMem.size > 3000) matchGamesMem.delete(matchGamesMem.keys().next().value);
         return p;
+    }
+
+    // Bounded-concurrency queue: push items any time, drain() resolves once everything pushed has finished.
+    function workPool(limit, fn) {
+        const q = [];
+        let active = 0, idle = null, idleRes = null;
+        const pump = () => {
+            while (active < limit && q.length) {
+                const item = q.shift();
+                active++;
+                Promise.resolve().then(() => fn(item)).catch(() => { }).finally(() => { active--; pump(); });
+            }
+            if (!active && !q.length && idleRes) { idleRes(); idle = idleRes = null; }
+        };
+        return {
+            push(item) { q.push(item); pump(); },
+            drain() {
+                if (!active && !q.length) return Promise.resolve();
+                return idle ??= new Promise(r => { idleRes = r; });
+            },
+        };
     }
 
     async function fetchMatchesHistory(opts = {}) {
@@ -704,6 +838,7 @@
             dateTo: opts.dateTo ?? null,
             matchTypes: opts.matchTypes?.length ? opts.matchTypes : null,
         };
+        net.history++;
         const d = await rpc('matchesHistory', payload);
         return {
             matches: d?.matches || [],
@@ -861,29 +996,53 @@
             latest: cached?.latest ?? null,
             versions: Array.isArray(cached?.versions) ? cached.versions : [],
             at: cached?.at || 0,
+            fullAt: cached?.fullAt || 0,   // last time a sync walked back to the 14d cut or to already-covered matches
+            rev: 1,                        // bumps whenever recs change (memo key for derived views)
             busy: null,
+            again: false,
             done: 0,
             total: 0,
             listeners: new Set(),
         };
     })();
 
+    // Coalesced listener notification: paints as games land without repainting per request.
+    let statsNotifyTimer = null;
+    function notifyStats(done) {
+        if (done) {
+            clearTimeout(statsNotifyTimer); statsNotifyTimer = null;
+            stats.listeners.forEach(fn => { try { fn(true); } catch { } });
+            return;
+        }
+        if (statsNotifyTimer) return;
+        statsNotifyTimer = setTimeout(() => {
+            statsNotifyTimer = null;
+            stats.listeners.forEach(fn => { try { fn(false); } catch { } });
+        }, 120);
+    }
+    let statsSaveTimer = null;
+    function saveStatsSoon() {
+        if (statsSaveTimer) return;
+        statsSaveTimer = setTimeout(() => { statsSaveTimer = null; saveStats(); }, 1500);
+    }
+
     function saveStats() {
         const cut = Date.now() - 14 * 864e5;
         stats.recs = stats.recs.filter(r => r.t >= cut);
         const keepMatchIds = new Set(stats.recs.map(r => r.mid));
         for (const id of [...stats.seenMatches]) {
-            if (!keepMatchIds.has(id) && stats.seenMatches.size > 600) stats.seenMatches.delete(id);
+            if (!keepMatchIds.has(id) && stats.seenMatches.size > 3000) stats.seenMatches.delete(id);
         }
         saveJSON(LS + 'stats-v1', {
             teamId: stats.teamId,
             recs: stats.recs,
-            seen: [...stats.seenMatches].slice(-600),
+            seen: [...stats.seenMatches].slice(-3000),
             main: stats.main,
             active: stats.active,
             latest: stats.latest,
             versions: stats.versions,
             at: stats.at,
+            fullAt: stats.fullAt,
         });
     }
 
@@ -943,9 +1102,35 @@
             res: won ? 1 : 0,
             cond: game.winCondition || null,
             turns: game.turnsPlayed ?? null,
+            oppTi: sideTitanium(game, isA ? 'b' : 'a'),
             myT: cleanTurrets(myTurrets),
             oppT: cleanTurrets(oppTurrets),
         };
+    }
+
+    // Final titanium for one side, if the games payload carries it (titaniumA / teamBTitanium / stats.a.titanium ...)
+    function keySide(k) {
+        if (/(?:A|_a)$/.test(k) || /^(?:team)?A[A-Z_]/.test(k) || /^(?:team_?)?a$/i.test(k)) return 'a';
+        if (/(?:B|_b)$/.test(k) || /^(?:team)?B[A-Z_]/.test(k) || /^(?:team_?)?b$/i.test(k)) return 'b';
+        return null;
+    }
+    function sideTitanium(game, side) {
+        if (!game || typeof game !== 'object') return null;
+        const num = v => (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+        for (const [k, v] of Object.entries(game)) {
+            if (/titan/i.test(k) && num(v) != null && keySide(k.replace(/titanium/i, '')) === side) return v;
+        }
+        for (const [k, v] of Object.entries(game)) {
+            if (!v || typeof v !== 'object' || /^turrets/.test(k)) continue;
+            if (keySide(k) === side) {
+                for (const [k2, v2] of Object.entries(v)) if (/titan/i.test(k2) && num(v2) != null) return v2;
+            }
+            for (const [k2, v2] of Object.entries(v)) {
+                if (keySide(k2) !== side || !v2 || typeof v2 !== 'object') continue;
+                for (const [k3, v3] of Object.entries(v2)) if (/titan/i.test(k3) && num(v3) != null) return v3;
+            }
+        }
+        return null;
     }
 
     function cleanTurrets(obj) {
@@ -958,76 +1143,123 @@
         return out;
     }
 
+    // Incremental sync of our own per-game records.
+    // Newest history page first; unseen completed matches go straight into a GAMES_CONC-wide pool while the next page
+    // loads, so the first games paint after ~2 round trips. Paging stops at the 14d cut or at matches an earlier full
+    // sync already covered (seen matches never get their games refetched; games are also cached in IndexedDB).
     function ensureStats(force = false) {
-        if (stats.busy) return stats.busy;
+        if (stats.busy) { if (force) stats.again = true; return stats.busy; }
         if (!force && stats.at && Date.now() - stats.at < STATS_TTL_MS && stats.recs.length) {
             return Promise.resolve(stats);
         }
+        stats.again = false;
         stats.busy = (async () => {
             const mine = await getMe();
             if (!mine.teamId) return stats;
             if (stats.teamId && stats.teamId !== mine.teamId) {
                 stats.recs = [];
                 stats.seenMatches.clear();
+                stats.fullAt = 0;
+                stats.rev++;
             }
             stats.teamId = mine.teamId;
-            const subs = await getSubmissions();
-
-            // Fetch recent finished matches involving our team (up to 4 pages = 200 matches or 14 days)
-            const cut = Date.now() - 14 * 864e5;
-            const toFetch = [];
-            let cursor = null;
-            for (let page = 0; page < 4; page++) {
-                const d = await fetchMatchesHistory({
-                    cursor,
-                    limit: 50,
-                    teamIdsLeft: [mine.teamId],
-                });
+            let subs = [];
+            const subsP = getSubmissions().then(x => { subs = x; recomputeVersions(subs); notifyStats(false); });
+            const startedAt = Date.now();
+            const cut = startedAt - 14 * 864e5;
+            // matches finishing slightly out of order: re-check an hour behind the last full sync
+            const covered = stats.fullAt ? Math.max(cut, stats.fullAt - 36e5) : cut;
+            const incremental = !!stats.fullAt && stats.recs.length > 0;
+            const existingIds = new Set(stats.recs.map(r => r.id));
+            stats.done = 0;
+            stats.total = 0;
+            const pool = workPool(GAMES_CONC, async m => {
+                const games = await getMatchGames(m.id, true);
+                if (games.length) {
+                    let added = false;
+                    for (const g of games) {
+                        const rec = extractGameRec(m, g, mine.teamId);
+                        if (rec && !existingIds.has(rec.id)) {
+                            existingIds.add(rec.id);
+                            stats.recs.push(rec);
+                            added = true;
+                        }
+                    }
+                    stats.seenMatches.add(m.id);
+                    if (added) { stats.rev++; recomputeVersions(subs); saveStatsSoon(); }
+                }
+                stats.done++;
+                notifyStats(false);
+            });
+            const queued = stats.queued = new Set();
+            let cursor = null, reachedEnd = false;
+            const limit = incremental ? 25 : 50;
+            for (let page = 0; page < 8; page++) {
+                const d = await fetchMatchesHistory({ cursor, limit, teamIdsLeft: [mine.teamId] });
                 const batch = d.matches || [];
                 let hitOld = false;
                 for (const m of batch) {
-                    if (m.status !== 'complete') continue;
                     const ts = parseTs(m.completedAt || m.createdAt);
-                    if (ts < cut) { hitOld = true; continue; }
-                    if (!stats.seenMatches.has(m.id)) toFetch.push(m);
+                    if (ts < covered) hitOld = true;
+                    if (m.status !== 'complete' || ts < cut) continue;
+                    if (!stats.seenMatches.has(m.id) && !queued.has(m.id)) {
+                        queued.add(m.id);
+                        stats.total++;
+                        pool.push(m);
+                    }
                 }
-                if (hitOld || !d.nextCursor || !batch.length) break;
+                if (hitOld || !d.nextCursor || !batch.length) { reachedEnd = true; break; }
                 cursor = d.nextCursor;
+                notifyStats(false);
             }
-
-            stats.done = 0;
-            stats.total = toFetch.length;
-            const q = [...toFetch];
-            const existingIds = new Set(stats.recs.map(r => r.id));
-            await Promise.all([0, 1, 2, 3].map(async () => {
-                for (let m; (m = q.shift());) {
-                    const games = await getMatchGames(m.id);
-                    if (games.length) {
-                        for (const g of games) {
-                            const rec = extractGameRec(m, g, mine.teamId);
-                            if (rec && !existingIds.has(rec.id)) {
-                                existingIds.add(rec.id);
-                                stats.recs.push(rec);
-                            }
-                        }
-                        stats.seenMatches.add(m.id);
-                    }
-                    stats.done++;
-                    if (stats.done % 4 === 0) {
-                        recomputeVersions(subs);
-                        stats.listeners.forEach(fn => fn(false));
-                    }
-                }
-            }));
+            await pool.drain();
+            await subsP.catch(() => { });
             recomputeVersions(subs);
             stats.at = Date.now();
+            if (reachedEnd && stats.done === stats.total && [...queued].every(id => stats.seenMatches.has(id))) stats.fullAt = startedAt;
             saveStats();
             return stats;
         })().catch(() => stats).finally(() => {
             stats.busy = null;
-            stats.listeners.forEach(fn => fn(true));
+            notifyStats(true);
+            if (stats.again) { stats.again = false; setTimeout(() => ensureStats(true), 0); }
         });
         return stats.busy;
+    }
+
+    // Poll for newly finished matches while a stats page is open and the tab is visible (one cheap history request).
+    let lastPollAt = 0;
+    function statsPageOpen() { return !!(ladderHook || teamHook || matchesHook || predictorHook); }
+    function ourLiveMatch() {
+        if (!stats.teamId) return false;
+        const cut = Date.now() - 2 * 36e5;
+        for (const m of matchCache.values()) {
+            if ((m.status === 'running' || m.status === 'queued') && (m.teamAId === stats.teamId || m.teamBId === stats.teamId)
+                && parseTs(m.startedAt || m.createdAt) > cut) return true;
+        }
+        return false;
+    }
+    function statsPollTick() {
+        if (typeof document === 'undefined' || document.visibilityState === 'hidden' || !statsPageOpen()) return;
+        const every = ourLiveMatch() ? POLL_LIVE_MS : POLL_MS;
+        if (Date.now() - lastPollAt < every - 500) return;
+        lastPollAt = Date.now();
+        ensureStats(true);
+    }
+    // The page's own polling (match page, live list) told us one of our matches just finished: sync right away.
+    let quickSyncTimer = null;
+    const quickSyncIds = new Set();
+    function queueQuickSync(id) {
+        quickSyncIds.add(id);
+        if (quickSyncTimer) return;
+        quickSyncTimer = setTimeout(() => {
+            quickSyncTimer = null;
+            const need = [...quickSyncIds].some(x => !stats.seenMatches.has(x) && !stats.queued?.has(x));
+            quickSyncIds.clear();
+            if (!need) return;
+            lastPollAt = Date.now();
+            ensureStats(true);
+        }, 800);
     }
 
     // ---------------------------------------------------------------- Pure stats & aggregation math
@@ -2926,6 +3158,8 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
         window.addEventListener('popstate', queueRoute);
         document.addEventListener('DOMContentLoaded', queueRoute);
         setInterval(route, 1500);
+        setInterval(statsPollTick, 2000);
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') statsPollTick(); });
         queueRoute();
     }
 
